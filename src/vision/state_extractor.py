@@ -181,9 +181,9 @@ class StateExtractor:
     _CLASS_LENGTH_M: Dict[int, float] = {3: 1.8, 2: 4.5, 1: 12.0, 4: 8.0}
     _DEFAULT_LENGTH_M: float = 4.5
     # Pixel lengths are derived at __init__ from _CLASS_LENGTH_M × px_per_meter.
-    # The old hardcoded values (car=30px) were calibrated for ~6.7 px/m, not 20 px/m.
-    _CLASS_LENGTH_PX: Dict[int, float] = {3: 10.0, 2: 30.0, 1: 80.0, 4: 55.0}
-    _DEFAULT_LENGTH_PX: float = 30.0
+    # Class-level defaults match default px_per_meter=20.0.
+    _CLASS_LENGTH_PX: Dict[int, float] = {3: 36.0, 2: 90.0, 1: 240.0, 4: 160.0}
+    _DEFAULT_LENGTH_PX: float = 90.0
 
     def __init__(
         self,

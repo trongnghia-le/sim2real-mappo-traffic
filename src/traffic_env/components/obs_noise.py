@@ -50,7 +50,7 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from src.traffic_env.config import DEFAULT_LANE_FEATURE_NAMES
+from src.traffic_env.config import DEFAULT_LANE_FEATURE_NAMES, DEFAULT_TLS_FEATURE_NAMES
 
 
 # Feature name -> offset within a 5-feature approach block (proxy layout).
@@ -158,10 +158,12 @@ class SensingNoiseModel:
     tls_feature_dim: int = 6
     seed: int = 0
     lane_feature_names: Sequence[str] = DEFAULT_LANE_FEATURE_NAMES
+    tls_feature_names: Optional[Sequence[str]] = None
 
     _rng: np.random.Generator = field(init=False)
     _delay_buf: Dict[str, np.ndarray] = field(default_factory=dict, init=False)
     _offset: Dict[str, int] = field(init=False)
+    _pressure_offset: Optional[int] = field(init=False)
 
     def __post_init__(self) -> None:
         self.config.validate()
@@ -170,6 +172,15 @@ class SensingNoiseModel:
         self._offset = {
             name: idx for idx, name in enumerate(self.lane_feature_names)
         }
+        if self.tls_feature_names is not None:
+            tls_names = list(self.tls_feature_names)
+            self._pressure_offset = (
+                tls_names.index("pressure_norm") if "pressure_norm" in tls_names else None
+            )
+        elif self.tls_feature_dim == len(DEFAULT_TLS_FEATURE_NAMES):
+            self._pressure_offset = DEFAULT_TLS_FEATURE_NAMES.index("pressure_norm")
+        else:
+            self._pressure_offset = self.tls_feature_dim - 1
 
     def reset(self, seed: Optional[int] = None) -> None:
         """Reset the delay buffer and (optionally) reseed the RNG."""
@@ -248,16 +259,22 @@ class SensingNoiseModel:
                 i = base + heavy_off
                 out[i] = out[i] + self._rng.normal(0.0, cfg.class_flip_rate * s)
 
-        # pressure_norm (last TLS dim): perturb its signed deviation from 0.5,
-        # which is what inherits the queue calibration error in deployment
-        p_idx = n_lane_block + self.tls_feature_dim - 1
-        if 0 <= p_idx < out.size:
-            dev = out[p_idx] - 0.5
-            out[p_idx] = 0.5 + dev * (1.0 + self._rng.normal(0.0, cfg.pressure_calib_sigma * s))
+        # pressure_norm: perturb its signed deviation from 0.5, which inherits
+        # the queue calibration error in deployment. Resolved by feature name
+        # so upstream-phase features (30-dim corridor obs) and pressure-ablated
+        # obs are never perturbed by mistake.
+        p_idx: Optional[int] = None
+        if self._pressure_offset is not None:
+            cand = n_lane_block + self._pressure_offset
+            if 0 <= cand < out.size:
+                p_idx = cand
+                dev = out[p_idx] - 0.5
+                out[p_idx] = 0.5 + dev * (1.0 + self._rng.normal(0.0, cfg.pressure_calib_sigma * s))
 
         # all features are bounded [0,1]; phase one-hot and timer are untouched
         np.clip(out[: n_lane_block], 0.0, 1.0, out=out[: n_lane_block])
-        out[p_idx] = float(np.clip(out[p_idx], 0.0, 1.0))
+        if p_idx is not None:
+            out[p_idx] = float(np.clip(out[p_idx], 0.0, 1.0))
         return out.astype(np.float32, copy=False)
 
 

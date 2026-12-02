@@ -594,6 +594,7 @@ class TestE8N4IrregularNetworkChoices:
             ROOT / "experiment" / "baselines" / "webster.py",
             ROOT / "experiment" / "baselines" / "actuated.py",
             ROOT / "scripts" / "run_pilot.py",
+            ROOT / "scripts" / "generate_ood_scenarios.py",
             ROOT / "experiment" / "runners" / "eval_noise_robustness.py",
             ROOT / "experiment" / "runners" / "eval_compare.py",
         ):

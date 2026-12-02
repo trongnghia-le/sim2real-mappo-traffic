@@ -31,6 +31,7 @@ Usage (from project root):
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -38,8 +39,22 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 _ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from src.core.policy_loader import MIN_SCHEMA_VERSION, is_legacy_schema_version
+
 RESULTS = _ROOT / "results" / "paper1_mappo"
 OUT_DIR = _ROOT / "figures"
+_TS_RE = re.compile(r"(\d{8}_\d{6})")
+_NON_CAMPAIGN_DIRS = frozenset({
+    "eval_tables",
+    "noise_robustness",
+    "iii_e",
+    "ablation",
+    "final2_evallogs",
+    "final2_launchlogs",
+})
 
 # matplotlib configured lazily inside _setup_mpl() so --help works without it.
 COL_W, PAGE_W = 3.5, 7.16
@@ -118,9 +133,47 @@ def _save_pub(fig, stem: str, out_dir: Optional[Path] = None) -> None:
 # Discovery
 # ---------------------------------------------------------------------------
 
-def latest_campaign() -> Optional[Path]:
-    cands = sorted(RESULTS.glob("campaign_*"))
-    return cands[-1] if cands else None
+def _campaign_rank_key(d: Path) -> Tuple[str, str, float, str]:
+    updated_at = ""
+    for pat in ("campaign_manifest.json", "campaign_manifest_shard*of*.json"):
+        for mp in sorted(d.glob(pat)):
+            try:
+                val = str(json.loads(mp.read_text(encoding="utf-8")).get("updated_at") or "")
+                if val > updated_at:
+                    updated_at = val
+            except Exception:
+                pass
+    m = _TS_RE.search(d.name)
+    ts_name = m.group(1) if m else ""
+    try:
+        mtime = float(d.stat().st_mtime)
+    except OSError:
+        mtime = 0.0
+    return (updated_at, ts_name, mtime, d.name)
+
+
+def latest_campaign(results_dir: Optional[Path] = None) -> Optional[Path]:
+    root = Path(results_dir) if results_dir is not None else RESULTS
+    if not root.exists():
+        return None
+    cands: List[Path] = []
+    for d in root.iterdir():
+        if not d.is_dir():
+            continue
+        if d.name in _NON_CAMPAIGN_DIRS or d.name.startswith("pilot_"):
+            continue
+        is_camp = (
+            d.name.startswith("campaign_")
+            or (d / "campaign_manifest.json").is_file()
+            or any(d.glob("campaign_manifest_shard*of*.json"))
+            or (d / "models").is_dir()
+            or (d / "tblogs").is_dir()
+        )
+        if is_camp:
+            cands.append(d)
+    if not cands:
+        return None
+    return max(cands, key=_campaign_rank_key)
 
 
 def parse_job_name(name: str) -> Optional[Tuple[str, str, str, int]]:
@@ -459,16 +512,30 @@ def fig_losses(
         plt.close(fig)
 
 
+def _summary_rank_key(sp: Path, data: dict) -> Tuple[int, int, str, str]:
+    ver = str(data.get("schema_version") or "")
+    is_current = 1 if (ver and not is_legacy_schema_version(ver, MIN_SCHEMA_VERSION)) else 0
+    m = _TS_RE.search(sp.parent.name)
+    has_ts = 1 if m else 0
+    ts_str = m.group(1) if m else ""
+    return (is_current, has_ts, ts_str, sp.parent.name)
+
+
 def _load_summaries(eval_dir: Optional[Path] = None) -> List[dict]:
     base = Path(eval_dir) if eval_dir is not None else (RESULTS / "eval_tables")
     if not base.exists():
         return []
-    by_net: Dict[str, Path] = {}
+    by_net: Dict[str, Tuple[Tuple[int, int, str, str], dict]] = {}
     for sp in sorted(base.glob("*/summary.json")):
-        scen = json.loads(sp.read_text(encoding="utf-8")).get("scenario", sp.parent.name)
-        if scen not in by_net or sp.parent.name > by_net[scen].parent.name:
-            by_net[scen] = sp
-    return [json.loads(p.read_text(encoding="utf-8")) for p in by_net.values()]
+        try:
+            data = json.loads(sp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        scen = data.get("scenario", sp.parent.name)
+        rk = _summary_rank_key(sp, data)
+        if scen not in by_net or rk > by_net[scen][0]:
+            by_net[scen] = (rk, data)
+    return [d for _, d in by_net.values()]
 
 
 # Per-method style (consistent across panels): (fill, hatch, label).
@@ -599,86 +666,20 @@ def fig_restriction_cost(eval_dir: Optional[Path] = None) -> None:
         print("[fig] restriction_cost: need both 'mappo' and 'privileged' arms — skip")
 
 
-def fig_noise(eval_dir: Optional[Path] = None) -> None:
-    """FIG-6 -- sensing-noise robustness, built for an IEEE Transactions page.
-
-    Two panels sharing one truncated y-axis:
-      (a) mean travel time vs the common noise-envelope scale, with a 95%
-          confidence band over the route seeds;
-      (b) the two structural failure modes (1-step latency, camera dropout)
-          against the clean reference, as a dot-and-whisker panel.
-
-    Panel (b) uses point estimates with 95% CI whiskers rather than bars: the
-    y-axis is shared with (a) and therefore truncated, and a bar encodes value
-    as length from zero, so bars on a non-zero baseline would misstate the
-    differences. Dots do not carry that implication and read honestly on a
-    truncated scale.
-
-    The strongest camera-deployable classical baseline (read from the MERGED
-    main-table eval for the same scenario) is a dashed reference drawn across
-    both panels; everything above it is the region where the learned policy
-    would trail that baseline. Exports vector PDF + SVG + 600-dpi PNG.
-    """
-    _setup_mpl()
-    import csv as _csv
+def _render_noise_panel(
+    runs: List[Tuple[np.ndarray, np.ndarray, np.ndarray, dict]],
+    ref_val: float,
+    ref_name: str,
+    stem: str,
+    out_dir: Optional[Path] = None,
+) -> None:
     import matplotlib.pyplot as plt
     from matplotlib.ticker import MultipleLocator
     from matplotlib.lines import Line2D
     from matplotlib.patches import Patch
 
-    base = RESULTS / "noise_robustness"
-    if not base.exists():
-        print("[fig] noise: no noise_robustness/ -- skip")
-        return
-
-    # -- strongest camera-deployable baseline (fallback keeps the fig honest
-    #    even when run outside the campaign layout) ----------------------
-    ref_val, ref_name = 321.6, "webster"
-    eval_base = Path(eval_dir) if eval_dir is not None else (RESULTS / "eval_tables")
-    for sj in sorted(eval_base.glob("*MERGED*/summary.json")):
-        try:
-            agg = json.loads(sj.read_text(encoding="utf-8"))["aggregates"]
-            cands = [(agg[m]["mean_travel_time_s"]["mean"], m)
-                     for m in ("webster", "lqi", "maxpressure", "sotl", "fixed")
-                     if m in agg]
-            if cands:
-                ref_val, ref_name = min(cands)
-        except Exception:
-            pass
-
-    # -- read the sweep(s): scale points + the two structural conditions --
     STRUCT = {"delay_1step": ("D", "1-step\nlatency"),
               "dropout_approach0": ("s", "Camera\ndropout")}
-    runs = []  # (scales, mean, ci95, {cond: (mean, ci95)})
-    for sweep in sorted(base.glob("*/sweep.csv")):
-        sc, mu, ci, struct = [], [], [], {}
-        with open(sweep, encoding="utf-8") as f:
-            for row in _csv.DictReader(f):
-                cond = row["condition"]
-                try:
-                    m = float(row["mean_travel_time_s"])
-                    sd = float(row.get("std_travel_time_s") or 0.0)
-                    n = max(int(float(row.get("n_seeds") or 1)), 1)
-                except (ValueError, TypeError):
-                    continue
-                half = 1.96 * sd / np.sqrt(n)
-                if cond.startswith("scale_"):
-                    try:
-                        s = float(cond.split("_", 1)[1])
-                    except ValueError:
-                        continue
-                    sc.append(s); mu.append(m); ci.append(half)
-                    if s == 0.0:
-                        struct["clean"] = (m, half)
-                elif cond in STRUCT:
-                    struct[cond] = (m, half)
-        if sc:
-            o = np.argsort(sc)
-            runs.append((np.array(sc)[o], np.array(mu)[o],
-                         np.array(ci)[o], struct))
-    if not runs:
-        print("[fig] noise: no scale_* conditions found -- skip")
-        return
 
     # -- shared, nicely-rounded y-range -----------------------------------
     lo = min([float((mu - ci).min()) for _, mu, ci, _ in runs]
@@ -765,8 +766,118 @@ def fig_noise(eval_dir: Optional[Path] = None) -> None:
                    bbox_to_anchor=(0.5, -0.02), columnspacing=1.6,
                    handlelength=2.1, handletextpad=0.5)
 
-        _save_pub(fig, "noise_robustness")
+        _save_pub(fig, stem, out_dir=out_dir)
         plt.close(fig)
+
+
+def fig_noise(
+    eval_dir: Optional[Path] = None,
+    noise_dir: Optional[Path] = None,
+    out_dir: Optional[Path] = None,
+) -> None:
+    """FIG-6 -- sensing-noise robustness, built for an IEEE Transactions page.
+
+    Two panels sharing one truncated y-axis:
+      (a) mean travel time vs the common noise-envelope scale, with a 95%
+          confidence band over the route seeds;
+      (b) the two structural failure modes (1-step latency, camera dropout)
+          against the clean reference, as a dot-and-whisker panel.
+
+    Groups sweeps strictly per network (never pooling across networks),
+    preferring schema >= 1.3.0 sweeps over legacy ones when present, and draws
+    the strongest camera-deployable baseline from each network's latest summary.
+    """
+    _setup_mpl()
+    import csv as _csv
+
+    base = Path(noise_dir) if noise_dir is not None else (RESULTS / "noise_robustness")
+    if not base.exists():
+        print("[fig] noise: no noise_robustness/ -- skip")
+        return
+
+    # -- strongest camera-deployable baseline per network ------------------
+    summaries_by_net: Dict[str, dict] = {
+        s.get("scenario", ""): s for s in _load_summaries(eval_dir=eval_dir)
+    }
+
+    def _baseline_ref(net: str) -> Tuple[float, str]:
+        s = summaries_by_net.get(net)
+        if s and "aggregates" in s:
+            agg = s["aggregates"]
+            cands = [
+                (agg[m]["mean_travel_time_s"]["mean"], m)
+                for m in ("webster", "lqi", "maxpressure", "sotl", "fixed")
+                if m in agg and np.isfinite(agg[m].get("mean_travel_time_s", {}).get("mean", np.nan))
+            ]
+            if cands:
+                return min(cands)
+        return 321.6, "webster"
+
+    # -- read the sweep(s): group by network & schema ----------------------
+    STRUCT_KEYS = {"delay_1step", "dropout_approach0"}
+    by_net_raw: Dict[str, List[Tuple[bool, Tuple[np.ndarray, np.ndarray, np.ndarray, dict]]]] = {}
+    for sweep in sorted(base.glob("*/sweep.csv")):
+        meta_path = sweep.parent / "summary.json"
+        net = "n3_grid"
+        is_130 = False
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                net = str(meta.get("network") or "n3_grid")
+                ver = str(meta.get("schema_version") or "")
+                is_130 = bool(ver) and not is_legacy_schema_version(ver, MIN_SCHEMA_VERSION)
+            except Exception:
+                pass
+
+        sc, mu, ci, struct = [], [], [], {}
+        with open(sweep, encoding="utf-8") as f:
+            for row in _csv.DictReader(f):
+                cond = row["condition"]
+                try:
+                    m = float(row["mean_travel_time_s"])
+                    sd = float(row.get("std_travel_time_s") or 0.0)
+                    n = max(int(float(row.get("n_seeds") or 1)), 1)
+                except (ValueError, TypeError):
+                    continue
+                half = 1.96 * sd / np.sqrt(n)
+                if cond.startswith("scale_"):
+                    try:
+                        s = float(cond.split("_", 1)[1])
+                    except ValueError:
+                        continue
+                    sc.append(s); mu.append(m); ci.append(half)
+                    if s == 0.0:
+                        struct["clean"] = (m, half)
+                elif cond in STRUCT_KEYS:
+                    struct[cond] = (m, half)
+        if sc:
+            o = np.argsort(sc)
+            entry = (np.array(sc)[o], np.array(mu)[o], np.array(ci)[o], struct)
+            by_net_raw.setdefault(net, []).append((is_130, entry))
+
+    by_net: Dict[str, List[Tuple[np.ndarray, np.ndarray, np.ndarray, dict]]] = {}
+    for net, entries in by_net_raw.items():
+        has_130 = any(flag for flag, _ in entries)
+        kept = [ent for flag, ent in entries if (flag or not has_130)]
+        if kept:
+            by_net[net] = kept
+
+    if not by_net:
+        print("[fig] noise: no scale_* conditions found -- skip")
+        return
+
+    nets = sorted(by_net)
+    if len(nets) == 1:
+        net = nets[0]
+        ref_val, ref_name = _baseline_ref(net)
+        _render_noise_panel(by_net[net], ref_val, ref_name, "noise_robustness", out_dir=out_dir)
+    else:
+        for net in nets:
+            ref_val, ref_name = _baseline_ref(net)
+            _render_noise_panel(by_net[net], ref_val, ref_name, f"noise_robustness_{net}", out_dir=out_dir)
+        canon_net = "n3_grid" if "n3_grid" in by_net else nets[0]
+        ref_val, ref_name = _baseline_ref(canon_net)
+        _render_noise_panel(by_net[canon_net], ref_val, ref_name, "noise_robustness", out_dir=out_dir)
 
 
 def fig_feature_recovery() -> None:
@@ -882,7 +993,7 @@ def main() -> None:
     if want["restriction_cost"]:
         fig_restriction_cost(eval_dir=eval_dir)
     if want["noise"]:
-        fig_noise(eval_dir=eval_dir)
+        fig_noise(eval_dir=eval_dir, out_dir=OUT_DIR)
     if want["feature_recovery"]:
         fig_feature_recovery()
     if want["demand_profile"]:

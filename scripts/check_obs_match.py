@@ -271,7 +271,7 @@ def check_structural() -> int:
     bad = []
     for cls_id, label in {3: "motorcycle", 2: "car", 1: "bus", 4: "truck"}.items():
         expected = VisionLaneMetrics.CLASS_LENGTH_M.get(cls_id, 4.5) * px_per_m
-        actual   = StateExtractor._CLASS_LENGTH_PX.get(cls_id, 30.0)
+        actual   = extractor._CLASS_LENGTH_PX.get(cls_id, extractor._DEFAULT_LENGTH_PX)
         ratio    = actual / max(expected, 1e-6)
         if abs(ratio - 1.0) > 0.15:
             bad.append(f"{label}: {actual:.1f}px vs expected {expected:.1f}px (ratio={ratio:.2f})")
@@ -556,9 +556,17 @@ def check_parameter_alignment() -> int:
 
     env_cfg = build_default_config(sumo_cfg_path=str(sumo_cfg_path), gui=False)
 
+    se_default_max_green = float(
+        StateExtractor(
+            tls_ids=list(TLS_IDS),
+            controlled_lanes_dict=CONTROLLED_LANES,
+            lane_rois=LANE_ROIS,
+            lane_groups=LANE_GROUPS,
+        ).max_green_time
+    )
     rows = [
         ("max_green_time (s)",
-         float(sp.get("max_green_time", 60)), float(env_cfg.sim.max_green_time), 90.0),
+         float(sp.get("max_green_time", 60)), float(env_cfg.sim.max_green_time), se_default_max_green),
         ("speed_cap (m/s)",
          float(sp.get("speed_cap", 15.0)), float(env_cfg.observation.speed_cap), 15.0),
         ("px_per_meter",

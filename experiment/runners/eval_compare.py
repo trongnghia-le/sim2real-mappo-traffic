@@ -55,6 +55,7 @@ import argparse
 import csv
 import glob
 import json
+import re
 import sys
 import tempfile
 import time
@@ -836,6 +837,133 @@ def pct_improvement(method_mean: float, ref_mean: float, lower_is_better: bool) 
     return direction * (method_mean - ref_mean) / abs(ref_mean) * 100.0
 
 
+def paired_hierarchical_bootstrap(
+    raw_rows: Sequence[Mapping[str, Any]],
+    reference: str,
+    n_boot: int = 10_000,
+    seed: int = 42,
+) -> Dict[str, Dict[str, dict]]:
+    """Paired/hierarchical bootstrap over (route_seed, train_seed) from raw_samples.
+
+    Reconciles deterministic baselines (varying only over route_seed) with
+    learned policies (varying over both train_seed and route_seed) by pairing
+    both controllers on the shared route scenarios while resampling training
+    seeds for learned methods.
+    """
+    by_metric: Dict[str, Dict[str, Dict[int, Dict[int, float]]]] = {
+        m: {} for m in METRIC_KEYS
+    }
+    for row in raw_rows:
+        method = str(row.get("method", ""))
+        if not method:
+            continue
+        try:
+            ckpt_idx = int(row.get("ckpt_idx", -1))
+            route_seed = int(row["route_seed"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        for metric in METRIC_KEYS:
+            try:
+                val = float(row.get(metric, np.nan))
+            except (TypeError, ValueError):
+                val = float("nan")
+            if np.isfinite(val):
+                (
+                    by_metric[metric]
+                    .setdefault(method, {})
+                    .setdefault(ckpt_idx, {})[route_seed]
+                ) = val
+
+    rng = np.random.default_rng(seed)
+    out: Dict[str, Dict[str, dict]] = {}
+
+    for metric in METRIC_KEYS:
+        by_method = by_metric[metric]
+        if reference not in by_method or not by_method[reference]:
+            out[metric] = {}
+            continue
+        ref_ckpts = sorted(by_method[reference])
+        per_method: Dict[str, dict] = {}
+        raw_p: Dict[str, float] = {}
+
+        for method, m_by_ckpt in by_method.items():
+            if method == reference or not m_by_ckpt:
+                continue
+            m_ckpts = sorted(m_by_ckpt)
+
+            # Common routes where every checkpoint of both methods is finite.
+            common_set = set(by_method[reference][ref_ckpts[0]].keys())
+            for ci in ref_ckpts[1:]:
+                common_set &= set(by_method[reference][ci].keys())
+            for ci in m_ckpts:
+                common_set &= set(m_by_ckpt[ci].keys())
+            common_routes = sorted(common_set)
+
+            r_cnt = len(common_routes)
+            k_ref = len(ref_ckpts)
+            k_m = len(m_ckpts)
+            if r_cnt < 2 or k_ref < 1 or k_m < 1:
+                per_method[method] = {
+                    "diff_ref_minus_method": float("nan"),
+                    "ci95_low": float("nan"),
+                    "ci95_high": float("nan"),
+                    "p_boot": float("nan"),
+                    "p_boot_holm": float("nan"),
+                    "n_routes": int(r_cnt),
+                    "n_ckpts_ref": int(k_ref),
+                    "n_ckpts_method": int(k_m),
+                }
+                raw_p[method] = float("nan")
+                continue
+
+            ref_mat = np.array(
+                [[by_method[reference][ci][rs] for rs in common_routes] for ci in ref_ckpts],
+                dtype=float,
+            )
+            m_mat = np.array(
+                [[m_by_ckpt[ci][rs] for rs in common_routes] for ci in m_ckpts],
+                dtype=float,
+            )
+
+            route_idx = rng.integers(0, r_cnt, size=(n_boot, r_cnt))
+            if k_ref > 1:
+                c_ref = rng.integers(0, k_ref, size=(n_boot, k_ref))
+                mu_ref = ref_mat[c_ref[:, :, None], route_idx[:, None, :]].mean(axis=(1, 2))
+            else:
+                mu_ref = ref_mat[0, route_idx].mean(axis=1)
+
+            if k_m > 1:
+                c_m = rng.integers(0, k_m, size=(n_boot, k_m))
+                mu_m = m_mat[c_m[:, :, None], route_idx[:, None, :]].mean(axis=(1, 2))
+            else:
+                mu_m = m_mat[0, route_idx].mean(axis=1)
+
+            diffs = mu_ref - mu_m
+            obs_diff = float(ref_mat.mean() - m_mat.mean())
+            ci_low, ci_high = np.percentile(diffs, [2.5, 97.5])
+            p_neg = (float(np.sum(diffs <= 0.0)) + 1.0) / (n_boot + 1.0)
+            p_pos = (float(np.sum(diffs >= 0.0)) + 1.0) / (n_boot + 1.0)
+            p_boot = float(min(1.0, 2.0 * min(p_neg, p_pos)))
+
+            per_method[method] = {
+                "diff_ref_minus_method": obs_diff,
+                "ci95_low": float(ci_low),
+                "ci95_high": float(ci_high),
+                "p_boot": p_boot,
+                "n_routes": int(r_cnt),
+                "n_ckpts_ref": int(k_ref),
+                "n_ckpts_method": int(k_m),
+            }
+            raw_p[method] = p_boot
+
+        adj = holm_bonferroni(raw_p)
+        for method in per_method:
+            per_method[method]["p_boot_holm"] = adj.get(method, float("nan"))
+        out[metric] = per_method
+
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Reporting
 # ---------------------------------------------------------------------------
@@ -843,6 +971,7 @@ def pct_improvement(method_mean: float, ref_mean: float, lower_is_better: bool) 
 def build_report(
     aggregates: Dict[str, Dict[str, Dict[str, float]]],
     reference: str,
+    raw_rows: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> dict:
     """aggregates: {method: {metric: {mean, ci95, values, ...}}}."""
     methods = list(aggregates)
@@ -872,7 +1001,10 @@ def build_report(
             per_method[method]["p_holm"] = adj.get(method, float("nan"))
         stats[metric] = per_method
 
-    return {"reference": reference, "stats": stats}
+    paired_boot = (
+        paired_hierarchical_bootstrap(raw_rows, reference) if raw_rows else {}
+    )
+    return {"reference": reference, "stats": stats, "paired_bootstrap": paired_boot}
 
 
 def print_table(aggregates, report) -> None:
@@ -912,6 +1044,7 @@ def write_outputs(
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     summary = {
+        "schema_version": "legacy" if getattr(args, "allow_legacy_schema", False) else MIN_SCHEMA_VERSION,
         "scenario": scenario_name,
         "split": args.split,
         "seeds": list(args.seeds),
@@ -924,6 +1057,7 @@ def write_outputs(
         "sensing_class": {m: SENSING_CLASS.get(m, "camera") for m in aggregates},
         "aggregates": aggregates,
         "stats": report["stats"],
+        "paired_bootstrap": report.get("paired_bootstrap", {}),
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
@@ -1105,7 +1239,7 @@ def run(args: argparse.Namespace) -> dict:
 
     ref_arg = METHOD_ALIASES.get(args.reference, args.reference)
     reference = ref_arg if ref_arg in aggregates else next(iter(aggregates))
-    report = build_report(aggregates, reference)
+    report = build_report(aggregates, reference, raw_rows=raw_rows)
 
     print_table(aggregates, report)
 

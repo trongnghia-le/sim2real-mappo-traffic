@@ -39,6 +39,11 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.core.policy_loader import MIN_SCHEMA_VERSION, is_legacy_schema_version
+
 RESULTS = ROOT / "results" / "paper1_mappo"
 PY = sys.executable
 
@@ -51,10 +56,58 @@ SUPPORTED_NETWORKS = ("n1", "n2_corridor", "n3_grid", "n4_irregular")
 DEFAULT_NETWORKS = ["n2_corridor", "n3_grid", "n4_irregular"]
 BASELINE_METHODS = ["webster", "lqi", "sotl", "fixed", "actuated", "mp"]
 
+_NON_CAMPAIGN_DIRS = frozenset({
+    "eval_tables",
+    "noise_robustness",
+    "iii_e",
+    "ablation",
+    "final2_evallogs",
+    "final2_launchlogs",
+})
+_TS_RE = re.compile(r"(\d{8}_\d{6})")
 
-def latest_campaign() -> Optional[Path]:
-    cands = sorted(RESULTS.glob("campaign_*"))
-    return cands[-1] if cands else None
+
+def _campaign_rank_key(d: Path) -> Tuple[str, str, float, str]:
+    updated_at = ""
+    for pat in ("campaign_manifest.json", "campaign_manifest_shard*of*.json"):
+        for mp in sorted(d.glob(pat)):
+            try:
+                val = str(json.loads(mp.read_text(encoding="utf-8")).get("updated_at") or "")
+                if val > updated_at:
+                    updated_at = val
+            except Exception:
+                pass
+    m = _TS_RE.search(d.name)
+    ts_name = m.group(1) if m else ""
+    try:
+        mtime = float(d.stat().st_mtime)
+    except OSError:
+        mtime = 0.0
+    return (updated_at, ts_name, mtime, d.name)
+
+
+def latest_campaign(results_dir: Optional[Path] = None) -> Optional[Path]:
+    root = Path(results_dir) if results_dir is not None else RESULTS
+    if not root.exists():
+        return None
+    cands: List[Path] = []
+    for d in root.iterdir():
+        if not d.is_dir():
+            continue
+        if d.name in _NON_CAMPAIGN_DIRS or d.name.startswith("pilot_"):
+            continue
+        is_camp = (
+            d.name.startswith("campaign_")
+            or (d / "campaign_manifest.json").is_file()
+            or any(d.glob("campaign_manifest_shard*of*.json"))
+            or (d / "models").is_dir()
+            or (d / "tblogs").is_dir()
+        )
+        if is_camp:
+            cands.append(d)
+    if not cands:
+        return None
+    return max(cands, key=_campaign_rank_key)
 
 
 def _select_canonical_checkpoint(job_dir: Path) -> Optional[Path]:
@@ -128,19 +181,30 @@ def discover_network_arms(campaign_dir: Path, network: str) -> Dict[str, List[Pa
     }
 
 
+def _summary_rank_key(summ: Path, data: dict) -> Tuple[int, int, str, str]:
+    ver = str(data.get("schema_version") or "")
+    is_current = 1 if (ver and not is_legacy_schema_version(ver, MIN_SCHEMA_VERSION)) else 0
+    m = _TS_RE.search(summ.parent.name)
+    has_ts = 1 if m else 0
+    ts_str = m.group(1) if m else ""
+    return (is_current, has_ts, ts_str, summ.parent.name)
+
+
 def _discover_newest_summaries(eval_dir: Path) -> List[Path]:
     """Newest summary.json per network directly under ``eval_dir``."""
     if not eval_dir.exists():
         return []
-    by_net: Dict[str, Path] = {}
+    by_net: Dict[str, Tuple[Tuple[int, int, str, str], Path]] = {}
     for summ in sorted(eval_dir.glob("*/summary.json")):
         try:
-            scen = json.loads(summ.read_text(encoding="utf-8")).get("scenario", summ.parent.name)
+            data = json.loads(summ.read_text(encoding="utf-8"))
         except Exception:
-            scen = summ.parent.name
-        if scen not in by_net or summ.parent.name > by_net[scen].parent.name:
-            by_net[scen] = summ
-    return list(by_net.values())
+            data = {}
+        scen = data.get("scenario", summ.parent.name)
+        rk = _summary_rank_key(summ, data)
+        if scen not in by_net or rk > by_net[scen][0]:
+            by_net[scen] = (rk, summ)
+    return [p for _, p in by_net.values()]
 
 
 def _run(cmd: List[str], label: str) -> bool:

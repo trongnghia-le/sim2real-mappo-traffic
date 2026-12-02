@@ -33,13 +33,48 @@ import json
 import sys
 import tempfile
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 RESULTS_ROOT = ROOT / "results" / "paper1_mappo" / "noise_robustness"
 DEFAULT_SCALES = (0.0, 0.5, 1.0, 2.0)
+
+
+def _obs_overrides_for_checkpoint(
+    run_cfg: Mapping[str, Any],
+    ckpt: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Rebuild the exact obs space a checkpoint was trained with."""
+    obs = (
+        (run_cfg.get("env_cfg") or {}).get("observation")
+        or ((ckpt or {}).get("env_cfg") or {}).get("observation")
+        or {}
+    )
+    out: Dict[str, Any] = {"lane_truncated": bool(obs.get("lane_truncated", False))}
+    if obs.get("lane_feature_names"):
+        out["lane_feature_names"] = tuple(obs["lane_feature_names"])
+    if obs.get("tls_feature_names"):
+        out["tls_feature_names"] = tuple(obs["tls_feature_names"])
+    elif "upstream_phase_obs" in run_cfg:
+        out["upstream_phase_obs"] = bool(run_cfg["upstream_phase_obs"])
+    return out
+
+
+def _resolve_ckpt_tag(ckpt_path: Path, network: str) -> str:
+    """Unique per-network/job output folder name for noise sweep artifacts."""
+    run_name = ckpt_path.parent.name
+    job_parent = ckpt_path.parent.parent
+    if job_parent != ckpt_path.parent and job_parent.name not in (
+        "",
+        "models",
+        "mappo",
+        "rl",
+        "paper1_mappo",
+    ):
+        return f"{job_parent.name}_{run_name}"
+    return f"{network}_{run_name}"
 
 
 # ---------------------------------------------------------------------------
@@ -99,6 +134,8 @@ def evaluate_condition(
             lane_feature_dim=env.config.lane_feature_dim,
             tls_feature_dim=env.config.observation.tls_feature_dim,
             seed=seed,
+            lane_feature_names=env.config.observation.lane_feature_names,
+            tls_feature_names=env.config.observation.tls_feature_names,
         )
         obs_dict, _ = env.reset(seed=seed)
         steps, done = 0, False
@@ -142,6 +179,7 @@ def main() -> None:
 
     from experiment.common.tripinfo import tripinfo_sumo_args
     from experiment.runners.train_ppo import Actor, RunningMeanStd
+    from src.core.policy_loader import MIN_SCHEMA_VERSION, validate_checkpoint_schema
     from src.traffic_env.components.obs_noise import NoiseConfig
     from src.traffic_env.config import build_default_config, load_lane_groups_json
     from src.traffic_env.envs.multi_agent import MappoTrafficEnv
@@ -155,6 +193,17 @@ def main() -> None:
     parser.add_argument("--eval-max-steps", type=int, default=1080)
     parser.add_argument("--min-green-time", type=int, default=15)
     parser.add_argument("--max-green-time", type=int, default=60)
+    parser.add_argument(
+        "--allow-legacy-schema",
+        action="store_true",
+        help=f"Allow checkpoints with env schema < {MIN_SCHEMA_VERSION} (debug only)",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=str,
+        default=None,
+        help="Optional explicit output directory (default: noise_robustness/<ckpt_tag>)",
+    )
     args = parser.parse_args()
 
     net_dir = ROOT / "sumo_configs" / "networks" / args.network
@@ -162,19 +211,36 @@ def main() -> None:
 
     ckpt_path = Path(args.checkpoint)
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    schema_ver = validate_checkpoint_schema(
+        ckpt_path,
+        min_version=MIN_SCHEMA_VERSION,
+        allow_legacy=bool(args.allow_legacy_schema),
+        ckpt=ckpt if isinstance(ckpt, dict) else None,
+        require_version=True,
+    )
 
-    # resolve obs_mode from the checkpoint's run_config; noise robustness is a
-    # PROXY-arm study — refuse a privileged checkpoint rather than silently mixing
+    # resolve obs_mode and obs_overrides from the checkpoint's run_config;
+    # noise robustness is a PROXY-arm study — refuse a privileged checkpoint.
     run_cfg_path = ckpt_path.parent / "run_config.json"
-    obs_mode = "proxy"
+    run_cfg: Dict[str, Any] = {}
     if run_cfg_path.exists():
-        obs_mode = (json.loads(run_cfg_path.read_text(encoding="utf-8"))
-                    .get("env_cfg", {}).get("observation", {}).get("obs_mode", "proxy"))
+        run_cfg = json.loads(run_cfg_path.read_text(encoding="utf-8"))
+    obs_mode = (
+        (run_cfg.get("env_cfg") or {}).get("observation", {}).get("obs_mode")
+        or ((ckpt if isinstance(ckpt, dict) else {}).get("env_cfg") or {})
+        .get("observation", {})
+        .get("obs_mode", "proxy")
+    )
     if obs_mode != "proxy":
         raise SystemExit(
             f"[noise] checkpoint obs_mode={obs_mode!r}; the VI-E robustness study "
             f"applies to the deployable PROXY arm only"
         )
+
+    obs_overrides = _obs_overrides_for_checkpoint(
+        run_cfg, ckpt if isinstance(ckpt, dict) else None
+    )
+    ckpt_tag = _resolve_ckpt_tag(ckpt_path, args.network)
 
     def env_factory(seed: int):
         env_cfg = build_default_config(
@@ -182,8 +248,9 @@ def main() -> None:
             gui=False, tls_ids=tls_ids, manual_lane_groups=lane_groups,
             max_steps=args.eval_max_steps, obs_mode="proxy",
             min_green_time=args.min_green_time, max_green_time=args.max_green_time,
+            **obs_overrides,
         )
-        tripinfo_path = Path(tempfile.gettempdir()) / f"noise_{ckpt_path.parent.name}_{seed}.xml"
+        tripinfo_path = Path(tempfile.gettempdir()) / f"noise_{ckpt_tag}_{seed}.xml"
         env = MappoTrafficEnv(
             config=env_cfg, gui=False, use_libsumo=False,
             extra_sumo_args=tripinfo_sumo_args(tripinfo_path),
@@ -194,6 +261,7 @@ def main() -> None:
     probe_cfg = build_default_config(
         sumo_cfg_path="x.sumocfg", tls_ids=tls_ids,
         manual_lane_groups=lane_groups, obs_mode="proxy",
+        **obs_overrides,
     )
     obs_dim = probe_cfg.local_obs_dim
     actor = Actor(obs_dim, 2)
@@ -237,12 +305,13 @@ def main() -> None:
         print(f"[noise] {label:<20} travel={res['mean_travel_time_s']:.1f}s "
               f"wait={res['mean_waiting_time_s']:.1f}s p95={res['p95_waiting_time_s']:.1f}s")
 
-    out_dir = RESULTS_ROOT / ckpt_path.parent.name
+    out_dir = Path(args.out_dir) if args.out_dir else (RESULTS_ROOT / ckpt_tag)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "summary.json").write_text(json.dumps({
         "checkpoint": str(ckpt_path),
         "network": args.network,
         "obs_mode": obs_mode,
+        "schema_version": schema_ver,
         "calibrated": calib.is_calibrated,
         "seeds": args.seeds,
         "conditions": rows,

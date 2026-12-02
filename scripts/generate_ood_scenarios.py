@@ -46,19 +46,23 @@ import shutil
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import List, Sequence, Tuple
+from typing import Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
+from experiment.baselines.webster import DEFAULT_PCU
 from scripts.generate_demand import (  # reuse the proven helpers
-    EPISODE_SECONDS, N1_REFERENCE_ENTRIES,
-    find_entries_exits, sample_departures, write_trips, route_with_duarouter,
+    EPISODE_SECONDS, N1_REFERENCE_ENTRIES, NETWORK_SCALE_OVERRIDES,
+    find_entries_exits, sample_departures, trapezoid_profile,
+    write_trips, route_with_duarouter,
 )
 
 NETWORKS_DIR = ROOT / "sumo_configs" / "networks"
+SUPPORTED_OOD_NETWORKS = ("n2_corridor", "n3_grid", "n4_irregular")
 
 # (profile -> (rate veh/s at N1 scale, asymmetric?))
 OOD_PROFILES = {
@@ -93,6 +97,12 @@ def _const_knots(rate: float) -> List[Tuple[float, float]]:
     return [(0.0, rate), (float(EPISODE_SECONDS), rate)]
 
 
+def _resolve_scale(name: str, n_entries: int, scale_arg: str) -> float:
+    if scale_arg == "auto":
+        return float(NETWORK_SCALE_OVERRIDES.get(name, n_entries / N1_REFERENCE_ENTRIES))
+    return float(scale_arg)
+
+
 def gen_ood_demand(name: str, seed: int, scale_arg: str) -> None:
     net_dir = NETWORKS_DIR / name
     net_path = net_dir / "intersections.net.xml"
@@ -101,7 +111,7 @@ def gen_ood_demand(name: str, seed: int, scale_arg: str) -> None:
         raise FileNotFoundError(f"{net_path} — run generate_networks.py first")
 
     entries, exits = find_entries_exits(net_path)
-    scale = len(entries) / N1_REFERENCE_ENTRIES if scale_arg == "auto" else float(scale_arg)
+    scale = _resolve_scale(name, len(entries), scale_arg)
     print(f"\n=== {name} OOD demand (entries={len(entries)} scale={scale:.2f}) ===")
 
     for profile, (rate, asym) in OOD_PROFILES.items():
@@ -127,6 +137,34 @@ def gen_ood_demand(name: str, seed: int, scale_arg: str) -> None:
         print(f"  [OK] ood_{profile}: {n} veh (rate {rate*scale:.2f} veh/s{' ASYM' if asym else ''})")
 
 
+def compute_moto_probs(pct: int) -> Dict[str, float]:
+    other_sum = sum(BASE_OTHER.values())
+    moto = pct / 100.0
+    rest = max(1.0 - moto, 0.0)
+    scale = rest / other_sum if other_sum > 0 else 0.0
+    return {"moto": moto, **{k: v * scale for k, v in BASE_OTHER.items()}}
+
+
+def mean_pcu_per_vehicle(
+    probs: Mapping[str, float],
+    pcu: Mapping[str, float] = DEFAULT_PCU,
+) -> float:
+    return float(sum(float(probs[k]) * float(pcu[k]) for k in probs))
+
+
+def _write_moto_vtypes(
+    base_vtypes: Path,
+    out_vtypes: Path,
+    probs: Mapping[str, float],
+) -> None:
+    tree = ET.parse(base_vtypes)
+    for vt in tree.getroot().iter("vType"):
+        vid = vt.get("id")
+        if vid in probs:
+            vt.set("probability", f"{probs[vid]:.4f}")
+    tree.write(out_vtypes, encoding="utf-8", xml_declaration=False)
+
+
 def gen_moto_sweep(name: str, seed: int = 42) -> None:
     net_dir = NETWORKS_DIR / name
     net_path = net_dir / "intersections.net.xml"
@@ -143,20 +181,10 @@ def gen_moto_sweep(name: str, seed: int = 42) -> None:
             "run generate_demand.py first")
     print(f"\n=== {name} motorcycle-share sweep (trips={trips.name}) ===")
 
-    other_sum = sum(BASE_OTHER.values())
     for pct in MOTO_PCTS:
-        moto = pct / 100.0
-        rest = max(1.0 - moto, 0.0)
-        scale = rest / other_sum if other_sum > 0 else 0.0
-        probs = {"moto": moto, **{k: v * scale for k, v in BASE_OTHER.items()}}
-
-        tree = ET.parse(base_vtypes)
-        for vt in tree.getroot().iter("vType"):
-            vid = vt.get("id")
-            if vid in probs:
-                vt.set("probability", f"{probs[vid]:.4f}")
+        probs = compute_moto_probs(pct)
         out_vtypes = net_dir / f"vtypes_moto{pct}.add.xml"
-        tree.write(out_vtypes, encoding="utf-8", xml_declaration=False)
+        _write_moto_vtypes(base_vtypes, out_vtypes, probs)
 
         # Each mix must be RE-ROUTED with its own vtypes: duarouter resolves the
         # type distribution into concrete per-vehicle types at routing time, so
@@ -172,6 +200,55 @@ def gen_moto_sweep(name: str, seed: int = 42) -> None:
                    f"demand_moto{pct}.rou.xml", f"vtypes_moto{pct}.add.xml")
         print(f"  [OK] moto{pct}: probs=" +
               " ".join(f"{k}={v:.3f}" for k, v in probs.items()))
+
+
+def gen_moto_pcu_sweep(
+    name: str,
+    seed: int = 42,
+    scale_arg: str = "auto",
+    rates: Tuple[float, float, float] = (0.40, 0.83, 1.67),
+) -> None:
+    """Motorcycle-share sweep holding expected PCU demand constant across {50,73,90}%."""
+    net_dir = NETWORKS_DIR / name
+    net_path = net_dir / "intersections.net.xml"
+    base_vtypes = net_dir / "vtypes.add.xml"
+    if not net_path.exists():
+        raise FileNotFoundError(f"{net_path} — run generate_networks.py first")
+    if not base_vtypes.exists():
+        raise FileNotFoundError(f"{base_vtypes} missing")
+
+    entries, exits = find_entries_exits(net_path)
+    base_scale = _resolve_scale(name, len(entries), scale_arg)
+    ref_pcu = mean_pcu_per_vehicle(compute_moto_probs(73))
+    knots = trapezoid_profile(low=rates[0], peak=rates[2], medium=rates[1])
+    print(f"\n=== {name} constant-PCU motorcycle-share sweep (ref_pcu={ref_pcu:.3f} PCU/veh) ===")
+
+    for pct in MOTO_PCTS:
+        probs = compute_moto_probs(pct)
+        mix_pcu = mean_pcu_per_vehicle(probs)
+        pcu_factor = ref_pcu / mix_pcu
+        eff_scale = base_scale * pcu_factor
+
+        out_vtypes = net_dir / f"vtypes_moto{pct}.add.xml"
+        _write_moto_vtypes(base_vtypes, out_vtypes, probs)
+
+        rng = np.random.default_rng(seed + 4000 + pct)
+        departs = sample_departures(knots, eff_scale, EPISODE_SECONDS, rng)
+        trips = net_dir / f"demand_moto{pct}_constpcu.trips.xml"
+        rou = net_dir / f"demand_moto{pct}_constpcu.rou.xml"
+        n = write_trips(trips, departs, entries, exits, rng, id_prefix=f"moto{pct}_pcu_")
+        if not route_with_duarouter(net_path, trips, out_vtypes, rou, seed + 4500 + pct):
+            shutil.copyfile(trips, rou)
+            print(f"  [WARN] moto{pct}_constpcu: duarouter unavailable — trips-as-routes")
+        _write_cfg(
+            net_dir / f"sumo_config_moto{pct}_constpcu.sumocfg",
+            f"demand_moto{pct}_constpcu.rou.xml",
+            f"vtypes_moto{pct}.add.xml",
+        )
+        print(
+            f"  [OK] moto{pct}_constpcu: {n} veh (mix_pcu={mix_pcu:.3f}, "
+            f"pcu_factor={pcu_factor:.3f}, est_pcu={n * mix_pcu:.0f})"
+        )
 
 
 def gen_lanebased_cfgs(name: str) -> None:
@@ -204,21 +281,24 @@ def main() -> None:
             pass
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--network", choices=["n2_corridor", "n3_grid"], default=None,
-                   help="default: both scaled networks")
+    p.add_argument("--network", choices=list(SUPPORTED_OOD_NETWORKS), default=None,
+                   help="default: all supported networks")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--scale", default="auto")
     p.add_argument("--skip-ood", action="store_true")
     p.add_argument("--skip-moto", action="store_true")
+    p.add_argument("--skip-moto-pcu", action="store_true")
     p.add_argument("--skip-lanebased", action="store_true")
     args = p.parse_args()
 
-    targets = [args.network] if args.network else ["n2_corridor", "n3_grid"]
+    targets = [args.network] if args.network else list(SUPPORTED_OOD_NETWORKS)
     for name in targets:
         if not args.skip_ood:
             gen_ood_demand(name, args.seed, args.scale)
         if not args.skip_moto:
             gen_moto_sweep(name, args.seed)
+        if not args.skip_moto_pcu:
+            gen_moto_pcu_sweep(name, args.seed, args.scale)
         if not args.skip_lanebased:
             gen_lanebased_cfgs(name)
     print("\nDone. Evaluate each generated sumo_config_*.sumocfg with eval_compare "

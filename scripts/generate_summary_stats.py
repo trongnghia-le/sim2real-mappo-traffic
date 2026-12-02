@@ -41,6 +41,7 @@ import argparse
 import json
 import math
 import re
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -53,6 +54,10 @@ except Exception:  # pragma: no cover
     _mannwhitneyu = None
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.core.policy_loader import MIN_SCHEMA_VERSION, is_legacy_schema_version
 
 # --------------------------------------------------------------------------- #
 # Metric + method metadata (kept aligned with eval_compare.METRIC_KEYS)
@@ -251,29 +256,43 @@ def effect_label(d: float) -> str:
 # Discovery
 # --------------------------------------------------------------------------- #
 
+def _summary_rank_key(summ: Path, data: dict) -> Tuple[int, int, str, str]:
+    ver = str(data.get("schema_version") or "")
+    is_current = 1 if (ver and not is_legacy_schema_version(ver, MIN_SCHEMA_VERSION)) else 0
+    m = _TS_RE.search(summ.parent.name)
+    has_ts = 1 if m else 0
+    ts_str = m.group(1) if m else ""
+    return (is_current, has_ts, ts_str, summ.parent.name)
+
+
 def discover_eval_tables(results_dir: Path) -> Dict[str, dict]:
     """Latest eval_compare summary.json per network (keyed by `scenario`)."""
-    out: Dict[str, Tuple[str, dict, Path]] = {}
+    out: Dict[str, Tuple[Tuple[int, int, str, str], dict, Path]] = {}
     for summ in sorted((results_dir / "eval_tables").glob("*/summary.json")):
         data = load_json(summ)
         if not data or "aggregates" not in data:
             continue
         scenario = data.get("scenario", summ.parent.name)
-        key = _ts_key(summ.parent)
+        key = _summary_rank_key(summ, data)
         if scenario not in out or key > out[scenario][0]:
             out[scenario] = (key, data, summ.parent)
     return {net: {"data": d, "dir": p} for net, (_, d, p) in out.items()}
 
 
 def discover_noise_sweep(results_dir: Path) -> Optional[dict]:
-    summaries = sorted((results_dir / "noise_robustness").glob("*/summary.json"),
-                       key=lambda p: _ts_key(p.parent))
-    if not summaries:
+    cands = []
+    for summ in sorted((results_dir / "noise_robustness").glob("*/summary.json")):
+        data = load_json(summ)
+        if not data:
+            continue
+        ver = str(data.get("schema_version") or "")
+        is_current = 1 if (ver and not is_legacy_schema_version(ver, MIN_SCHEMA_VERSION)) else 0
+        cands.append(((is_current, _ts_key(summ.parent), summ.parent.name), data, summ.parent))
+    if not cands:
         return None
-    data = load_json(summaries[-1])
-    if not data:
-        return None
-    return {"data": data, "dir": summaries[-1].parent}
+    cands.sort(key=lambda item: item[0])
+    _, data, parent_dir = cands[-1]
+    return {"data": data, "dir": parent_dir}
 
 
 def _load_campaign_dir(camp_dir: Path) -> Optional[dict]:
@@ -312,19 +331,50 @@ def _load_campaign_dir(camp_dir: Path) -> Optional[dict]:
     }
 
 
+_NON_CAMPAIGN_DIRS = frozenset({
+    "eval_tables",
+    "noise_robustness",
+    "iii_e",
+    "ablation",
+    "final2_evallogs",
+    "final2_launchlogs",
+})
+
+
+def _campaign_rank_key(camp_dir: Path) -> Tuple[str, str, float, str]:
+    updated_at = ""
+    for pat in ("campaign_manifest.json", "campaign_manifest_shard*of*.json"):
+        for mp in sorted(camp_dir.glob(pat)):
+            d = load_json(mp)
+            if isinstance(d, dict):
+                ts = str(d.get("updated_at") or "")
+                if ts > updated_at:
+                    updated_at = ts
+    try:
+        mtime = float(camp_dir.stat().st_mtime)
+    except OSError:
+        mtime = 0.0
+    return (updated_at, _ts_key(camp_dir), mtime, camp_dir.name)
+
+
 def discover_campaign(results_dir: Path, campaign_id: Optional[str]) -> Optional[dict]:
     if campaign_id:
         return _load_campaign_dir(results_dir / campaign_id)
-    cand_dirs = sorted(
-        {
-            p.parent
-            for pat in ("campaign_*/campaign_manifest.json", "campaign_*/campaign_manifest_shard*of*.json")
-            for p in results_dir.glob(pat)
-        },
-        key=_ts_key,
-    )
+    cand_dirs: List[Path] = []
+    if not results_dir.exists():
+        return None
+    for d in results_dir.iterdir():
+        if not d.is_dir():
+            continue
+        if d.name in _NON_CAMPAIGN_DIRS or d.name.startswith("pilot_"):
+            continue
+        if (d / "campaign_manifest.json").is_file() or any(
+            d.glob("campaign_manifest_shard*of*.json")
+        ):
+            cand_dirs.append(d)
     if not cand_dirs:
         return None
+    cand_dirs.sort(key=_campaign_rank_key)
     return _load_campaign_dir(cand_dirs[-1])
 
 
