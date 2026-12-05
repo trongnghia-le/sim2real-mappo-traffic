@@ -279,8 +279,9 @@ mkdir -p "${REPO_DIR}/results" "${REPO_DIR}/models"
 # manifest when SHARD is set so sharded VMs resume their own state cleanly.
 LOCAL_CAMPAIGN_DIR="${REPO_DIR}/results/paper1_mappo/${CAMPAIGN_ID}"
 if [ ! -d "${LOCAL_CAMPAIGN_DIR}" ]; then
-  if gsutil -q stat "gs://${BUCKET}/${CAMPAIGN_ID}/results/paper1_mappo/${CAMPAIGN_ID}/${MANIFEST_NAME}" 2>/dev/null; then
-    log "Fresh disk detected with existing GCS state (${MANIFEST_NAME}); restoring from gs://${BUCKET}/${CAMPAIGN_ID}/..."
+  if gsutil -q stat "gs://${BUCKET}/${CAMPAIGN_ID}/results/paper1_mappo/${CAMPAIGN_ID}/${MANIFEST_NAME}" 2>/dev/null || \
+     gsutil -q stat "gs://${BUCKET}/${CAMPAIGN_ID}/results/paper1_mappo/${CAMPAIGN_ID}/campaign_manifest.json" 2>/dev/null; then
+    log "Fresh disk detected with existing GCS state; restoring from gs://${BUCKET}/${CAMPAIGN_ID}/..."
     gsutil -m rsync -r "gs://${BUCKET}/${CAMPAIGN_ID}/results" "${REPO_DIR}/results" || true
     gsutil -m rsync -r "gs://${BUCKET}/${CAMPAIGN_ID}/models" "${REPO_DIR}/models" || true
   fi

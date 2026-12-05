@@ -99,6 +99,19 @@ REVISION130_ARMS: Tuple[
     (2, "n4_irregular", "ippo",  "proxy",      "full",              "none",                S5_SEEDS,  (),                        ""),
 )
 
+# 5-job Canary Pilot (seed=42) to verify N2/N3/N4 headline margins and 300k-step
+# convergence flatness before scaling out the remaining 90 jobs. Uses identical
+# job names so `--preset revision130 --campaign-id revision130` skips them later.
+REVISION130_CANARY_ARMS: Tuple[
+    Tuple[int, str, str, str, str, str, Tuple[int, ...], Tuple[str, ...], str], ...
+] = (
+    (1, "n3_grid",      "mappo", "proxy", "full", "none", (42,), (),                        ""),
+    (1, "n3_grid",      "ippo",  "proxy", "full", "none", (42,), (),                        ""),
+    (1, "n4_irregular", "mappo", "proxy", "full", "none", (42,), (),                        ""),
+    (1, "n2_corridor",  "mappo", "proxy", "full", "none", (42,), (),                        ""),
+    (1, "n2_corridor",  "mappo", "proxy", "full", "none", (42,), ("--no-n2-coordination",), "_base"),
+)
+
 
 # ---------------------------------------------------------------------------
 # Job model
@@ -175,7 +188,7 @@ def _resolve_total_timesteps(args: argparse.Namespace) -> int:
     override = getattr(args, "total_timesteps", None)
     if override is not None:
         return int(override)
-    if getattr(args, "preset", None) == "revision130":
+    if getattr(args, "preset", None) in ("revision130", "revision130_canary"):
         return REVISION130_TOTAL_TIMESTEPS
     return DEFAULT_TOTAL_TIMESTEPS
 
@@ -306,8 +319,10 @@ def build_revision130_jobs(
     args: argparse.Namespace,
     campaign_dir: Path,
     passthrough: List[str],
+    arms: Optional[Sequence[Tuple[int, str, str, str, str, str, Tuple[int, ...], Tuple[str, ...], str]]] = None,
 ) -> List[Job]:
     jobs: List[Job] = []
+    spec = arms if arms is not None else REVISION130_ARMS
     for (
         tier,
         network,
@@ -318,7 +333,7 @@ def build_revision130_jobs(
         seeds,
         extra_flags,
         name_suffix,
-    ) in REVISION130_ARMS:
+    ) in spec:
         for seed in seeds:
             jobs.append(
                 _make_job(
@@ -340,8 +355,11 @@ def build_revision130_jobs(
 
 
 def build_jobs(args: argparse.Namespace, campaign_dir: Path, passthrough: List[str]) -> List[Job]:
-    if getattr(args, "preset", None) == "revision130":
-        jobs = build_revision130_jobs(args, campaign_dir, passthrough)
+    preset = getattr(args, "preset", None)
+    if preset == "revision130":
+        jobs = build_revision130_jobs(args, campaign_dir, passthrough, REVISION130_ARMS)
+    elif preset == "revision130_canary":
+        jobs = build_revision130_jobs(args, campaign_dir, passthrough, REVISION130_CANARY_ARMS)
     else:
         jobs = []
         for network in args.networks:
@@ -589,9 +607,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--preset", choices=["revision130"], default=None,
-                        help="Named campaign preset (overrides --networks/--algos/"
-                             "--obs-modes/--seeds/--reward-presets/--obs-ablations)")
+    parser.add_argument("--preset", choices=["revision130", "revision130_canary"], default=None,
+                        help="Named campaign preset (revision130 = full 95-job campaign; "
+                             "revision130_canary = 5-job seed=42 pilot)")
     parser.add_argument("--tier", choices=["1", "2", "all"], default="all",
                         help="Filter jobs by tier (1, 2, or all; tier-1 jobs are "
                              "always scheduled before tier-2 when --tier all)")
