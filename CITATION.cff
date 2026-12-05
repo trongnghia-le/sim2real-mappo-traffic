@@ -10,15 +10,16 @@ type: software
 authors:
   - family-names: Le
     given-names: Trong Nghia
-    email: tronghia256@gmail.com
+    affiliation: "Institute of Intelligent and Interactive Technologies, University of Economics Ho Chi Minh City, Vietnam"
+    email: nghiale.31241024698@st.ueh.edu.vn
   - family-names: Nguyen
     given-names: Thien Bao
-    affiliation: "Institute of Intelligent and Interactive Technologies (3IT), University of Economics Ho Chi Minh City (UEH)"
+    affiliation: "Institute of Intelligent and Interactive Technologies, University of Economics Ho Chi Minh City, Vietnam"
     email: baont@ueh.edu.vn
-version: "1.0.0"
-date-released: "2026-07-07"
+version: "1.3.0"
+date-released: "2026-12-06"
 license: MIT
-repository-code: "https://github.com/tronghia256-EdgeAI/Sim2Real-MAPPO-Traffic"
+repository-code: "https://github.com/trongnghia-le/sim2real-mappo-traffic"
 keywords:
   - reinforcement learning
   - traffic signal control
@@ -29,12 +30,12 @@ keywords:
   - SUMO
 preferred-citation:
   type: article
-  title: "Camera-Observable MAPPO for Traffic Signal Control"
+  title: "Simulation Validation of Camera-Observable Multi-Agent Reinforcement Learning for Traffic Signal Control in Mixed Motorcycle-Dominant Vietnamese Urban Traffic"
   authors:
     - family-names: Le
       given-names: Trong Nghia
     - family-names: Nguyen
       given-names: Thien Bao
-  journal: "Computers and Electrical Engineering"
+  journal: "Scientific Reports"
   year: 2026
-  notes: "Under review."
+  notes: "Manuscript in preparation / under review."

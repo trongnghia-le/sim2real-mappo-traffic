@@ -58,6 +58,7 @@ BASELINE_METHODS = ["webster", "lqi", "sotl", "fixed", "actuated", "mp"]
 
 _NON_CAMPAIGN_DIRS = frozenset({
     "eval_tables",
+    "classical_baselines_130",
     "noise_robustness",
     "iii_e",
     "ablation",

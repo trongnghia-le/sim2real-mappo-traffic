@@ -49,6 +49,7 @@ OUT_DIR = _ROOT / "figures"
 _TS_RE = re.compile(r"(\d{8}_\d{6})")
 _NON_CAMPAIGN_DIRS = frozenset({
     "eval_tables",
+    "classical_baselines_130",
     "noise_robustness",
     "iii_e",
     "ablation",

@@ -156,8 +156,8 @@ An IPPO variant (independent critics on local obs) isolates the CTDE contributio
 ## 🛠 Installation
 
 ```bash
-git clone https://github.com/tronghia256-EdgeAI/Sim2Real-MAPPO-Traffic.git
-cd Sim2Real-MAPPO-Traffic
+git clone https://github.com/trongnghia-le/sim2real-mappo-traffic.git
+cd sim2real-mappo-traffic
 
 python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
@@ -284,7 +284,7 @@ If you use this work, please cite the paper (currently **under review**):
   title     = {{Camera-Observable MAPPO for Traffic Signal Control}},
   year      = {2026},
   publisher = {GitHub},
-  url       = {https://github.com/tronghia256-EdgeAI/Sim2Real-MAPPO-Traffic},
+  url       = {https://github.com/trongnghia-le/sim2real-mappo-traffic},
   license   = {MIT}
 }
 ```

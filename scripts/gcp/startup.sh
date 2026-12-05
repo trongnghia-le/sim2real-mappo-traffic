@@ -41,7 +41,7 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin:${PATH:-}"
 
-REPO_URL="https://github.com/tronghia256-EdgeAI/Sim2Real-MAPPO-Traffic.git"
+REPO_URL="https://github.com/trongnghia-le/sim2real-mappo-traffic.git"
 SUMO_VERSION="1.24.0"
 WORK_ROOT="/opt/sim2real-mappo"
 REPO_DIR="${WORK_ROOT}/repo"
